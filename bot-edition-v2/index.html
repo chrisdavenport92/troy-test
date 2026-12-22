@@ -238,7 +238,11 @@ input,textarea{-webkit-user-select:text;user-select:text}
 #dlg .pX{position:absolute;top:6px;right:6px;width:44px;height:44px;min-width:44px;padding:0;margin:0;font-size:22px;line-height:40px;text-align:center;background:#5a2a12;color:#ffe9b0;border:2px solid #1a1008;box-shadow:inset 0 0 0 1px #c8804a;border-radius:6px;z-index:5}
 #dlg>h2:first-of-type{padding-right:50px}
 </style>
-<script>/* Bot Edition storage isolation: all keys prefixed so v36.6 saves are never touched */window.BOTLS=(function(){var PF='troyBot__',ls=null;try{ls=window.localStorage;}catch(e){}return {PREFIX:PF,getItem:function(k){try{return ls?ls.getItem(PF+k):null;}catch(e){return null;}},setItem:function(k,v){if(!ls)throw new Error('storage unavailable');ls.setItem(PF+k,String(v));},removeItem:function(k){try{if(ls)ls.removeItem(PF+k);}catch(e){}}};})();</script><script>/*! bot-audio-engine.js - Defender of Troy "Bot Edition" audio pack v1.0.0
+<script>/* Bot Edition storage isolation: all keys prefixed so v36.6 saves are never touched */window.BOTLS=(function(){var PF='troyBot__',ls=null;try{ls=window.localStorage;}catch(e){}return {PREFIX:PF,getItem:function(k){try{return ls?ls.getItem(PF+k):null;}catch(e){return null;}},setItem:function(k,v){if(!ls)throw new Error('storage unavailable');ls.setItem(PF+k,String(v));},removeItem:function(k){try{if(ls)ls.removeItem(PF+k);}catch(e){}}};})();</script><script>/*! bot-audio-engine.js - Defender of Troy "Bot Edition" audio pack v1.1.0 (audit-1000x)
+ * v1.1.0: safety soft-clip + auto-trim mix, SFX spam protection (per-cue cooldown, per-cue voice cap,
+ * burst budget), music override stack (pushMusic/popMusic/setMusicContext/restoreMusic), mute-aware
+ * desired-track state, iOS interrupted/suspended recovery, touchstart/pointerdown unlock.
+ * 100% backward compatible with the v1.0.0 window.TroyBotAudio API.
  * Zero-dependency, fully procedural Web Audio (no samples, no external files, works offline).
  * Plain script (IIFE) - safe to inline in a script tag. All music & SFX are original.
  * Exposes window.TroyBotAudio.
@@ -757,6 +761,19 @@ input,textarea{-webkit-user-select:text;user-select:text}
     } catch (e) { return null; }
   }
 
+  // Soft clipper: identity below 0.8, smoothly saturating above, asymptote 0.97 (cannot exceed ~0.97).
+  function makeSoftClip(ctx) {
+    var ws = ctx.createWaveShaper(), n = 4096, curve = new Float32Array(n), T = 0.8, C = 0.97;
+    for (var i = 0; i < n; i++) {
+      var x = (i / (n - 1)) * 2 - 1, a = Math.abs(x);
+      var y = a <= T ? a : T + (C - T) * Math.tanh((a - T) / (C - T));
+      curve[i] = x < 0 ? -y : y;
+    }
+    ws.curve = curve;
+    try { ws.oversample = '2x'; } catch (e) {}
+    return ws;
+  }
+
   // Build the output chain on a context: in -> master(mute/vol) -> compressor -> destination
   function buildChain(ctx) {
     var input = ctx.createGain();
@@ -776,8 +793,18 @@ input,textarea{-webkit-user-select:text;user-select:text}
       var ssend = ctx.createGain(); ssend.gain.value = 0.10;
       sfxBus.connect(ssend); ssend.connect(rev);
     }
-    input.connect(master); master.connect(comp); comp.connect(ctx.destination);
-    return { input: input, musicBus: musicBus, sfxBus: sfxBus, master: master, comp: comp };
+    input.connect(master); master.connect(comp);
+    // v1.1 safety stage: gentle auto-trim (only pulls down dense mixes) -> soft clipper (never reaches 1.0)
+    var trim = null, clip = null;
+    try {
+      trim = ctx.createDynamicsCompressor();
+      trim.threshold.value = -5; trim.knee.value = 3; trim.ratio.value = 4;
+      trim.attack.value = 0.004; trim.release.value = 0.25;
+      clip = makeSoftClip(ctx);
+    } catch (e) { trim = null; clip = null; }
+    if (trim && clip) { comp.connect(trim); trim.connect(clip); clip.connect(ctx.destination); }
+    else comp.connect(ctx.destination);
+    return { input: input, musicBus: musicBus, sfxBus: sfxBus, master: master, comp: comp, trim: trim, clip: clip };
   }
 
   // ------------------------------------------------------------------ SFX definitions
@@ -899,10 +926,102 @@ input,textarea{-webkit-user-select:text;user-select:text}
       noiseHit(c, o, t + 0.2, 0.12, 0.12, 'bandpass', 1200, 700, 1.5); // leather purse
       pluckAt(c, o, t + 0.22, 587.33 * p, 0.3, 0.5);
       pluckAt(c, o, t + 0.3, 880 * p, 0.28, 0.6);
+    },
+    // ---------------- v1.1 additions (original) ----------------
+    loot_uncommon: function (c, o, t, r) { // small two-note lyre glint for uncommon beams / small rewards
+      var p = 0.99 + r() * 0.02;
+      pluckAt(c, o, t, 659.25 * p, 0.24, 0.4, -0.1);
+      pluckAt(c, o, t + 0.08, 880 * p, 0.24, 0.5, 0.1);
+    },
+    loot_epic: function (c, o, t, r) { // epic beam: rising lyre run + low drum + shimmer (between rare and legendary)
+      var p = 0.99 + r() * 0.02, ns = [523.25, 622.25, 783.99, 1046.5, 1244.51];
+      for (var i = 0; i < ns.length; i++) pluckAt(c, o, t + i * 0.06, ns[i] * p, 0.3, 0.6, (i / 4 - 0.5) * 0.5);
+      playDrum(c, o, 'D', t + 0.3, 0.3);
+      bell(c, o, t + 0.32, 2093 * p, 0.07, 0.6);
+      bell(c, o, t + 0.4, 2637 * p, 0.05, 0.6);
+    },
+    salvage: function (c, o, t, r) { // Relic Forge: hammer on bronze, crackle, dust sparkle
+      var p = 0.95 + r() * 0.1;
+      noiseHit(c, o, t, 0.35, 0.06, 'bandpass', 2600 * p, 1800, 2.5);
+      toneHit(c, o, t, 0.28, 0.16, 'triangle', 620 * p, 540 * p);
+      toneHit(c, o, t, 0.12, 0.22, 'sine', 1660 * p, 1600 * p);
+      noiseHit(c, o, t + 0.1, 0.16, 0.18, 'highpass', 5000, 6500);
+      toneHit(c, o, t + 0.12, 0.07, 0.16, 'sine', 2400 * p, 3100 * p);
+    },
+    flow_up: function (c, o, t, r) { // Battle Flow tier up: short rising pipe fifth
+      var p = 0.98 + r() * 0.04;
+      toneHit(c, o, t, 0.16, 0.12, 'triangle', 587.33 * p, 587.33 * p);
+      toneHit(c, o, t + 0.09, 0.18, 0.24, 'triangle', 880 * p, 880 * p);
+      toneHit(c, o, t + 0.09, 0.06, 0.22, 'sine', 1760 * p, 1760 * p);
+    },
+    elite_down: function (c, o, t, r) { // Rare Elite / champion slain: falling brass + frame drum
+      var p = 0.98 + r() * 0.04;
+      var osc = c.createOscillator(); osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(392 * p, t); osc.frequency.exponentialRampToValueAtTime(196 * p, t + 0.45);
+      var fl = c.createBiquadFilter(); fl.type = 'lowpass'; fl.frequency.setValueAtTime(2400, t); fl.frequency.exponentialRampToValueAtTime(600, t + 0.5);
+      var g = c.createGain(); env(g, t, 0.02, 0.22, 0.15, 0.3, t + 0.5);
+      osc.connect(fl); fl.connect(g); g.connect(o); osc.start(t); osc.stop(t + 0.55);
+      playDrum(c, o, 'D', t, 0.4); playDrum(c, o, 'C', t + 0.02, 0.18);
+    },
+    trial_fail: function (c, o, t, r) { // Trial lost / left: descending sombre lyre phrase
+      var p = 0.99 + r() * 0.02, ns = [587.33, 523.25, 440, 349.23];
+      for (var i = 0; i < ns.length; i++) pluckAt(c, o, t + i * 0.14, ns[i] * p, 0.26, 0.6, (i - 1.5) * 0.1);
+      playDrum(c, o, 'D', t + 0.42, 0.3);
+    },
+    deny: function (c, o, t, r) { // not enough gold / dust / locked: dull low double knock
+      var p = 0.97 + r() * 0.06;
+      toneHit(c, o, t, 0.24, 0.09, 'square', 196 * p, 185 * p);
+      toneHit(c, o, t + 0.11, 0.22, 0.12, 'square', 165 * p, 150 * p);
+      noiseHit(c, o, t, 0.08, 0.05, 'lowpass', 900, 500);
+    },
+    equip: function (c, o, t, r) { // gear / cosmetic equipped: leather + buckle click + short ring
+      var p = 0.95 + r() * 0.1;
+      noiseHit(c, o, t, 0.22, 0.07, 'bandpass', 1500 * p, 900, 1.2);
+      toneHit(c, o, t + 0.04, 0.16, 0.05, 'square', 1800 * p, 1700 * p);
+      toneHit(c, o, t + 0.06, 0.12, 0.2, 'triangle', 1174.66 * p, 1174.66 * p);
+    },
+    unequip: function (c, o, t, r) { // gear removed: softer reverse of equip
+      var p = 0.95 + r() * 0.1;
+      noiseHit(c, o, t, 0.18, 0.08, 'bandpass', 1000 * p, 1400, 1.2);
+      toneHit(c, o, t + 0.05, 0.11, 0.16, 'triangle', 880 * p, 784 * p);
+    },
+    nemesis_rise: function (c, o, t, r) { // Nemesis returns: ominous low horn swell + heartbeat drums
+      var p = 0.98 + r() * 0.04;
+      var osc = c.createOscillator(); osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(110 * p, t); osc.frequency.linearRampToValueAtTime(116.5 * p, t + 0.9);
+      var o2 = c.createOscillator(); o2.type = 'sawtooth'; o2.frequency.setValueAtTime(155.56 * p, t);
+      var fl = c.createBiquadFilter(); fl.type = 'lowpass'; fl.Q.value = 3;
+      fl.frequency.setValueAtTime(300, t); fl.frequency.linearRampToValueAtTime(1500, t + 0.5); fl.frequency.linearRampToValueAtTime(400, t + 1.0);
+      var g = c.createGain(); env(g, t, 0.25, 0.24, 0.4, 0.35, t + 1.0);
+      osc.connect(fl); o2.connect(fl); fl.connect(g); g.connect(o);
+      osc.start(t); osc.stop(t + 1.05); o2.start(t); o2.stop(t + 1.05);
+      playDrum(c, o, 'D', t + 0.05, 0.45); playDrum(c, o, 'D', t + 0.38, 0.4);
+    },
+    ui: function (c, o, t, r) { // panel / tab click: tiny soft tick
+      var p = 0.97 + r() * 0.06;
+      toneHit(c, o, t, 0.09, 0.05, 'sine', 1320 * p, 1320 * p);
     }
   };
   var SFX_DUR = { sword: 0.25, crit: 0.6, wand: 0.35, telegraph: 0.3, loot_rare: 0.9, loot_legendary: 1.8,
-    bounty_done: 1.1, level_up: 1.8, coin: 0.4, wave_horn: 1.0, emporium_buy: 1.0 };
+    bounty_done: 1.1, level_up: 1.8, coin: 0.4, wave_horn: 1.0, emporium_buy: 1.0,
+    loot_uncommon: 0.6, loot_epic: 1.2, salvage: 0.4, flow_up: 0.35, elite_down: 0.6, trial_fail: 1.1,
+    deny: 0.25, equip: 0.3, unequip: 0.25, nemesis_rise: 1.1, ui: 0.06 };
+  // Spam protection (v1.1). minGap = ms before the same cue may retrigger; maxVoices = same cue overlapping cap.
+  var SFX_RULES = {
+    sword: { minGap: 40, maxVoices: 3 }, crit: { minGap: 60, maxVoices: 3 }, wand: { minGap: 50, maxVoices: 3 },
+    telegraph: { minGap: 250, maxVoices: 2 }, coin: { minGap: 60, maxVoices: 3 }, ui: { minGap: 40, maxVoices: 2 },
+    deny: { minGap: 150, maxVoices: 1 }, flow_up: { minGap: 150, maxVoices: 2 }, salvage: { minGap: 70, maxVoices: 3 },
+    equip: { minGap: 80, maxVoices: 2 }, unequip: { minGap: 80, maxVoices: 2 },
+    loot_uncommon: { minGap: 120, maxVoices: 2 }, loot_rare: { minGap: 120, maxVoices: 2 },
+    loot_epic: { minGap: 150, maxVoices: 2 }, loot_legendary: { minGap: 200, maxVoices: 2 },
+    wave_horn: { minGap: 400, maxVoices: 1 }, bounty_done: { minGap: 150, maxVoices: 2 },
+    level_up: { minGap: 500, maxVoices: 1 }, emporium_buy: { minGap: 120, maxVoices: 2 },
+    elite_down: { minGap: 300, maxVoices: 1 }, trial_fail: { minGap: 500, maxVoices: 1 }, nemesis_rise: { minGap: 800, maxVoices: 1 }
+  };
+  var SFX_DEFAULT_RULE = { minGap: 50, maxVoices: 3 };
+  // reward / fanfare cues keep full level inside a burst; combat/UI spam gets progressively quieter
+  var SFX_PRIORITY = { loot_legendary: 1, loot_epic: 1, level_up: 1, bounty_done: 1, wave_horn: 1, trial_fail: 1, nemesis_rise: 1, elite_down: 1 };
+  var BURST_WINDOW = 0.12, BURST_FREE = 3;
 
   // ------------------------------------------------------------------ engine state
   var LS_KEY = 'troyBotAudio.muted';
@@ -910,9 +1029,15 @@ input,textarea{-webkit-user-select:text;user-select:text}
   var muted = false, volume = 1, hidden = false;
   var current = null; // { name, gain, start, idx, loop, timer }
   var fading = [];    // old music instances fading out
-  var sfxVoices = []; // { end }
+  var sfxVoices = []; // { end, name }
   var MAX_SFX_VOICES = 12;
+  var sfxLast = {};   // name -> ctx time of last accepted play
+  var burstTimes = []; // ctx times of recent accepted SFX (burst budget)
   var pendingMusic = null; // remember request made before unlock
+  var baseMusic = null;    // last track requested through playMusic ('stop' -> null)
+  var musicStack = [];     // override stack of tracks pushed above the base
+  var musLog = [];         // recent music actions (debug/testing)
+  var sfxStats = { played: 0, throttled: 0, dropped: 0, muted: 0 };
   var LOOKAHEAD = 0.25, TICK_MS = 40, XFADE = 0.8;
 
   try { var mv = root.BOTLS && root.BOTLS.getItem(LS_KEY); if (mv === '1') muted = true; } catch (e) {}
@@ -943,6 +1068,8 @@ input,textarea{-webkit-user-select:text;user-select:text}
     } catch (e) {}
   }
 
+  function isHidden() { try { return !!(root.document && root.document.hidden); } catch (e) { return false; } }
+
   function resumeCtx() {
     if (!ctx) return;
     try { if (ctx.state !== 'running' && ctx.state !== 'closed') swallow(ctx.resume()); } catch (e) {}
@@ -960,9 +1087,11 @@ input,textarea{-webkit-user-select:text;user-select:text}
     try {
       if (!ctx) return;
       // iOS fires 'interrupted' (non-standard) after calls, Siri, lock screen etc.
-      if ((ctx.state === 'interrupted' || ctx.state === 'suspended') && unlocked && !hidden) {
-        // don't fight a deliberate background suspend
-        if (ctx.state === 'interrupted') resumeCtx();
+      if ((ctx.state === 'interrupted' || ctx.state === 'suspended') && unlocked && !hidden && !isHidden()) {
+        // iOS can leave the context 'interrupted' or 'suspended' after calls / Siri / lock screen.
+        // Try to resume; if the browser requires a gesture, the gesture listeners below revive it.
+        resumeCtx();
+        if (current && !current.timer) startTimer(current);
       }
     } catch (e) {}
   }
@@ -975,14 +1104,14 @@ input,textarea{-webkit-user-select:text;user-select:text}
       var wasUnlocked = unlocked;
       unlocked = true;
       applyMaster(0.05);
-      if (!wasUnlocked && pendingMusic) { var pm = pendingMusic; pendingMusic = null; playMusic(pm); }
+      if (!wasUnlocked && pendingMusic) { var pm = pendingMusic; pendingMusic = null; applyTrack(pm, XFADE); }
       else if (current && !current.timer) startTimer(current);
       return true;
     } catch (e) { return false; }
   }
 
   // one-time first-gesture listeners (capture phase, passive)
-  var gestureEvents = ['touchend', 'pointerup', 'mousedown', 'click', 'keydown'];
+  var gestureEvents = ['touchstart', 'touchend', 'pointerdown', 'pointerup', 'mousedown', 'click', 'keydown'];
   var gestureHandler = function () {
     // Kept for the page lifetime: iOS can re-suspend/interrupt audio later (calls, lock
     // screen, tab switches), and the next user gesture must be able to resume it.
@@ -1014,12 +1143,13 @@ input,textarea{-webkit-user-select:text;user-select:text}
           if (!ctx) return;
           hidden = !!root.document.hidden;
           if (hidden) { try { swallow(ctx.suspend()); } catch (e) {} }
-          else if (unlocked) { resumeCtx(); if (current && !current.timer) startTimer(current); }
+          else if (unlocked) { hidden = false; resumeCtx(); if (current && !current.timer) startTimer(current); }
         } catch (e) {}
       });
     }
     if (root.addEventListener) {
-      root.addEventListener('pageshow', function () { try { hidden = false; if (ctx && unlocked) resumeCtx(); } catch (e) {} });
+      root.addEventListener('pageshow', function () { try { hidden = false; if (ctx && unlocked) { resumeCtx(); if (current && !current.timer) startTimer(current); } } catch (e) {} });
+      root.addEventListener('focus', function () { try { if (ctx && unlocked && !isHidden()) { hidden = false; resumeCtx(); if (current && !current.timer) startTimer(current); } } catch (e) {} });
     }
   } catch (e) {}
 
@@ -1066,43 +1196,156 @@ input,textarea{-webkit-user-select:text;user-select:text}
     }, (dur + 0.5) * 1000);
   }
 
+  // Internal: make `name` the audible track (crossfade). Does not touch base/stack bookkeeping.
+  function applyTrack(name, fade) {
+    if (!unlocked || !ctx || !chain) return false;
+    if (current && current.name === name) return true;
+    if (!current && name === 'stop') return true;
+    resumeCtx();
+    var now = ctx.currentTime;
+    if (current) { fadeOutInstance(current, now, name === 'stop' ? Math.min(fade, 0.6) : fade); current = null; }
+    // keep at most 3 fading tails alive (rapid switching) - oldest tails are cut quickly
+    while (fading.length > 3) {
+      var old = fading.shift();
+      try { var og = old.gain.gain; og.cancelScheduledValues(now); og.setValueAtTime(og.value, now); og.linearRampToValueAtTime(0.0001, now + 0.05); } catch (e) {}
+      (function (o) { root.setTimeout(function () { try { o.gain.disconnect(); } catch (e) {} }, 150); })(old);
+    }
+    if (name === 'stop') return true;
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(1, now + fade);
+    g.connect(chain.musicBus);
+    var m = { name: name, gain: g, start: now + 0.06, idx: 0, loop: 0, timer: null, stopped: false, track: getTrack(name) };
+    current = m;
+    startTimer(m);
+    return true;
+  }
+  function desiredTrack() { return musicStack.length ? musicStack[musicStack.length - 1] : baseMusic; }
+  function logMus(a) { musLog.push(a); if (musLog.length > 24) musLog.shift(); }
+  function fadeOf(opts, dflt) { return opts && typeof opts.fade === 'number' ? Math.max(0.01, opts.fade) : dflt; }
+  function validTrack(n) { return n === 'stop' || !!MUSIC[n]; }
+
+  // v1.0.0 behaviour preserved: sets the track directly (clears any override stack).
   function playMusic(name, opts) {
     try {
       name = String(name || 'stop');
       if (name !== 'stop' && !MUSIC[name]) return false;
-      if (!unlocked || !ctx || !chain) { pendingMusic = name === 'stop' ? null : name; if (name === 'stop') pendingMusic = null; return false; }
-      var fade = opts && typeof opts.fade === 'number' ? Math.max(0.01, opts.fade) : XFADE;
-      if (current && current.name === name) return true;
-      resumeCtx();
-      var now = ctx.currentTime;
-      if (current) { fadeOutInstance(current, now, name === 'stop' ? Math.min(fade, 0.6) : fade); current = null; }
-      if (name === 'stop') return true;
-      var g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, now);
-      g.gain.linearRampToValueAtTime(1, now + fade);
-      g.connect(chain.musicBus);
-      var m = { name: name, gain: g, start: now + 0.06, idx: 0, loop: 0, timer: null, stopped: false, track: getTrack(name) };
-      current = m;
-      startTimer(m);
+      baseMusic = name === 'stop' ? null : name;
+      musicStack.length = 0;
+      logMus('play:' + name);
+      if (!unlocked || !ctx || !chain) { pendingMusic = name === 'stop' ? null : name; return false; }
+      return applyTrack(name, fadeOf(opts, XFADE));
+    } catch (e) { return false; }
+  }
+
+  // Push an override track (e.g. 'boss' during a boss fight). Returns a token for popMusic(token).
+  var pushSeq = 0;
+  function pushMusic(name, opts) {
+    try {
+      name = String(name || '');
+      if (!MUSIC[name]) return 0;
+      var tok = ++pushSeq;
+      musicStack.push(name); stackTokens.push(tok);
+      logMus('push:' + name);
+      if (!unlocked || !ctx || !chain) { pendingMusic = name; return tok; }
+      applyTrack(name, fadeOf(opts, XFADE));
+      return tok;
+    } catch (e) { return 0; }
+  }
+  var stackTokens = [];
+  // Pop the top override (or, with a token, that override and anything above it) and restore what was below.
+  function popMusic(token, opts) {
+    try {
+      if (!musicStack.length) return false;
+      if (typeof token === 'number' && token > 0) {
+        var i = stackTokens.indexOf(token);
+        if (i < 0) return false;
+        musicStack.length = i; stackTokens.length = i;
+      } else { musicStack.pop(); stackTokens.pop(); }
+      var d = desiredTrack();
+      logMus('pop->' + (d || 'stop'));
+      if (!unlocked || !ctx || !chain) { pendingMusic = d; return true; }
+      applyTrack(d || 'stop', fadeOf(opts, XFADE));
       return true;
+    } catch (e) { return false; }
+  }
+  // Clear all overrides and go back to the base track (or silence if the base was stopped / never set).
+  function restoreMusic(opts) {
+    try {
+      musicStack.length = 0; stackTokens.length = 0;
+      logMus('restore->' + (baseMusic || 'stop'));
+      if (!unlocked || !ctx || !chain) { pendingMusic = baseMusic; return true; }
+      applyTrack(baseMusic || 'stop', fadeOf(opts, XFADE));
+      return true;
+    } catch (e) { return false; }
+  }
+  // Idempotent context switch, safe to call every frame / on a timer.
+  //   'trial' | 'gauntlet'            -> gauntlet
+  //   'boss'                          -> boss (stacks above trial, so leaving the boss returns to gauntlet)
+  //   'hub'                           -> hub as the BASE track (clears overrides)
+  //   'normal' | 'restore' | 'none'   -> clear overrides; back to base (silence if no base = game's own music)
+  function setMusicContext(mode, opts) {
+    try {
+      mode = String(mode || 'normal');
+      var top = musicStack.length ? musicStack[musicStack.length - 1] : null;
+      if (mode === 'trial' || mode === 'gauntlet') {
+        if (top === 'gauntlet') return true;
+        if (musicStack.indexOf('gauntlet') >= 0) { // boss above trial ended? collapse to trial
+          var gi = musicStack.indexOf('gauntlet'); musicStack.length = gi + 1; stackTokens.length = gi + 1;
+          if (!unlocked || !ctx || !chain) { pendingMusic = 'gauntlet'; return true; }
+          applyTrack('gauntlet', fadeOf(opts, XFADE)); return true;
+        }
+        pushMusic('gauntlet', opts); return true;
+      }
+      if (mode === 'boss') {
+        if (top === 'boss') return true;
+        pushMusic('boss', opts); return true;
+      }
+      if (mode === 'hub') { return playMusic('hub', opts) || baseMusic === 'hub'; }
+      if (mode === 'normal' || mode === 'restore' || mode === 'none' || mode === 'stop') {
+        if (!musicStack.length && (current ? current.name : null) === baseMusic) return true;
+        if (!musicStack.length && !current && !baseMusic) return true;
+        return restoreMusic(opts);
+      }
+      return false;
     } catch (e) { return false; }
   }
 
   function playSfx(name, opts) {
     try {
       if (!unlocked || !ctx || !chain || !SFX[name]) return false;
+      if (muted && !(opts && opts.force)) { sfxStats.muted++; return true; } // silent, and handled (no fallback needed)
       if (ctx.state !== 'running') resumeCtx();
       var now = ctx.currentTime;
-      // voice limiting: drop finished, refuse if too many active
+      var rule = SFX_RULES[name] || SFX_DEFAULT_RULE;
+      // per-cue cooldown (spam protection). Returns true: the cue was handled, just skipped.
+      var last = sfxLast[name];
+      if (last !== undefined && (now - last) * 1000 < rule.minGap && now >= last) { sfxStats.throttled++; return true; }
+      // drop finished voices
       for (var i = sfxVoices.length - 1; i >= 0; i--) if (sfxVoices[i].end < now) sfxVoices.splice(i, 1);
-      if (sfxVoices.length >= MAX_SFX_VOICES) return false;
+      var same = 0;
+      for (var j = 0; j < sfxVoices.length; j++) if (sfxVoices[j].name === name) same++;
+      if (same >= rule.maxVoices) { sfxStats.dropped++; return true; }
+      if (sfxVoices.length >= MAX_SFX_VOICES) {
+        if (!SFX_PRIORITY[name]) { sfxStats.dropped++; return true; }
+      }
+      sfxLast[name] = now;
+      // burst budget: count SFX started in the last BURST_WINDOW seconds; extra ones are quieter
+      for (var b = burstTimes.length - 1; b >= 0; b--) if (now - burstTimes[b] > BURST_WINDOW) burstTimes.splice(b, 1);
+      var inBurst = burstTimes.length;
+      burstTimes.push(now);
+      var comp = 1;
+      if (!SFX_PRIORITY[name] && inBurst >= BURST_FREE) comp = Math.max(0.35, Math.sqrt(BURST_FREE / (inBurst + 1)));
+      // overall density trim: many overlapping tails -> gently quieter new voices
+      if (!SFX_PRIORITY[name] && sfxVoices.length >= 6) comp *= Math.max(0.6, 1 - 0.06 * (sfxVoices.length - 5));
       var vol = opts && typeof opts.volume === 'number' ? clamp(opts.volume, 0, 2) : 1;
-      var g = ctx.createGain(); g.gain.value = vol * (0.94 + Math.random() * 0.12);
+      var g = ctx.createGain(); g.gain.value = vol * comp * (0.94 + Math.random() * 0.12);
       g.connect(chain.sfxBus);
       var t = now + 0.005;
       SFX[name](ctx, g, t, Math.random);
       var dur = SFX_DUR[name] || 1;
-      sfxVoices.push({ end: t + dur });
+      sfxVoices.push({ end: t + dur, name: name });
+      sfxStats.played++;
       root.setTimeout(function () { try { g.disconnect(); } catch (e) {} }, (dur + 2.5) * 1000);
       return true;
     } catch (e) { return false; }
@@ -1143,7 +1386,7 @@ input,textarea{-webkit-user-select:text;user-select:text}
   }
 
   var api = {
-    version: '1.0.0',
+    version: '1.1.0',
     unlock: unlock,
     setMuted: setMuted,
     isMuted: function () { return muted; },
@@ -1154,6 +1397,16 @@ input,textarea{-webkit-user-select:text;user-select:text}
     playSfx: playSfx,
     stopMusic: function () { return playMusic('stop'); },
     currentMusic: function () { return current ? current.name : null; },
+    desiredMusic: function () { return desiredTrack() || null; },
+    baseMusic: function () { return baseMusic; },
+    musicStack: function () { return musicStack.slice(); },
+    pushMusic: pushMusic,
+    popMusic: popMusic,
+    restoreMusic: restoreMusic,
+    setMusicContext: setMusicContext,
+    sfxStats: function () { var o = {}, k; for (k in sfxStats) o[k] = sfxStats[k]; o.activeVoices = sfxVoices.length; return o; },
+    musicLog: function () { return musLog.slice(); },
+    contextState: function () { try { return ctx ? ctx.state : 'none'; } catch (e) { return 'none'; } },
     isUnlocked: function () { return unlocked; },
     isAvailable: function () { return !!AC(); },
     getContext: function () { return ctx; },
@@ -1170,7 +1423,7 @@ input,textarea{-webkit-user-select:text;user-select:text}
   catch (e) { root.TroyBotAudio = api; }
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
 
-</script><script>/* v22.6 update check */(function(){var V='36.6.2';function chk(){try{fetch('version.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(j){if(!j||!j.version)return;var a=String(j.version).split('.').map(Number),b=V.split('.').map(Number),n=0;for(var i=0;i<3;i++){if((a[i]||0)!==(b[i]||0)){n=(a[i]||0)>(b[i]||0)?1:-1;break;}}if(n>0){var d=document.createElement('div');d.id='updReady';d.textContent='Update ready';d.style.cssText='position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:99999;background:#2a1914;color:#ffe27a;border:2px solid #c9a24a;padding:6px 14px;font:14px sans-serif;border-radius:6px';document.body.appendChild(d);setTimeout(function(){location.replace(location.pathname+'?v='+j.version)},1500);}}).catch(function(){});}catch(e){}}window.__BUILD=V;if(document.readyState==='loading')addEventListener('DOMContentLoaded',chk);else chk();addEventListener('pageshow',function(e){if(e.persisted)chk();});document.addEventListener('visibilitychange',function(){if(!document.hidden)chk();});})();</script><script>/* TEST BUILD password gate */(function(){var H='11b7ab4d4f23532a244120c5c0875a1919fd978cc51cc6edc54fb3e7d1bd4185',K='troy_test_unlock';try{if(localStorage.getItem(K)===H)return;}catch(e){}
+</script><script>/* v22.6 update check */(function(){var V='36.6.3';function chk(){try{fetch('version.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null}).then(function(j){if(!j||!j.version)return;var a=String(j.version).split('.').map(Number),b=V.split('.').map(Number),n=0;for(var i=0;i<3;i++){if((a[i]||0)!==(b[i]||0)){n=(a[i]||0)>(b[i]||0)?1:-1;break;}}if(n>0){var d=document.createElement('div');d.id='updReady';d.textContent='Update ready';d.style.cssText='position:fixed;left:50%;top:12px;transform:translateX(-50%);z-index:99999;background:#2a1914;color:#ffe27a;border:2px solid #c9a24a;padding:6px 14px;font:14px sans-serif;border-radius:6px';document.body.appendChild(d);setTimeout(function(){location.replace(location.pathname+'?v='+j.version)},1500);}}).catch(function(){});}catch(e){}}window.__BUILD=V;if(document.readyState==='loading')addEventListener('DOMContentLoaded',chk);else chk();addEventListener('pageshow',function(e){if(e.persisted)chk();});document.addEventListener('visibilitychange',function(){if(!document.hidden)chk();});})();</script><script>/* TEST BUILD password gate */(function(){var H='11b7ab4d4f23532a244120c5c0875a1919fd978cc51cc6edc54fb3e7d1bd4185',K='troy_test_unlock';try{if(localStorage.getItem(K)===H)return;}catch(e){}
 function mk(){var d=document.createElement('div');d.id='pwGate';d.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#1a1008;display:flex;align-items:center;justify-content:center;font:16px sans-serif;color:#ffe27a';
 d.innerHTML='<form id="pwF" style="text-align:center"><div style="margin-bottom:10px">Troy Bot Edition test build</div><input id="pwI" type="password" autocomplete="off" placeholder="Password" style="font-size:16px;padding:8px;border:2px solid #c9a24a;background:#2a1914;color:#ffe27a;border-radius:6px"> <button id="pwB" style="font-size:16px;padding:8px 14px;background:#c9a24a;border:0;border-radius:6px">Enter</button><div id="pwE" style="margin-top:8px;color:#ff7a6a;min-height:20px"></div></form>';
 document.body.appendChild(d);['pointerdown','touchstart','keydown','mousedown'].forEach(function(t){d.addEventListener(t,function(e){e.stopPropagation();},true);});
@@ -14452,7 +14705,7 @@ function beNoise(ac,t0,dur,vol,fc){const n=Math.max(1,Math.floor(ac.sampleRate*d
   const s=ac.createBufferSource(),f=ac.createBiquadFilter(),g=ac.createGain();s.buffer=b;f.type='lowpass';f.frequency.value=fc||1200;g.gain.value=vol;s.connect(f);f.connect(g);g.connect(ac.destination);s.start(t0);}
 const BE_SL={};
 function beSfx(k,arg){if(!SFX.on||BE.muteAll)return;const tn=performance.now();if(tn-(BE_SL[k]||0)<(k==='horn'?2500:60))return;BE_SL[k]=tn;
-  try{const A=beEng();if(A){let n=BE_AMAP[k];if(k==='chime')n=arg>=4?'loot_legendary':arg>=2?'loot_rare':null;if(n&&A.playSfx(n,{volume:Math.max(0.15,beVol())}))return;}}catch(e){}
+  try{const A=beEng();if(A){let n=BE_AMAP[k];if(k==='chime')n=arg>=4?'loot_legendary':arg>=3?'loot_epic':arg>=2?'loot_rare':'loot_uncommon';if(n&&A.playSfx(n,{volume:Math.max(0.15,beVol())}))return;}}catch(e){}
   if(k==='buy'){k='chime';arg=4;}const ac=beAC();if(!ac)return;
   try{const t=ac.currentTime+0.005,v=beVol();
     if(k==='crit'){beTone(ac,'sine',140,48,t,0.16,0.5*v);beNoise(ac,t,0.07,0.25*v,900);}
@@ -14544,8 +14797,8 @@ function beSalvSpares(){let n=0,d=0;for(const k of Object.keys(P.inv)){const it=
   toast(n?'Salvaged '+n+' spare piece'+(n>1?'s':'')+': +'+d+' Relic Dust':'No weaker Common/Uncommon spares to salvage');if(n)beSfx('dust');return n;}
 const BE_BLESS={edge:{n:"Ares' Edge",d:'+1% damage per rank',max:5},fort:{n:"Hermes' Fortune",d:'+2% bonus-drop luck per rank',max:5}};
 function beBlessCost(k){return 25*((beSt().bl[k]||0)+1);}
-function beBlessBuy(k){const b=beSt(),B=BE_BLESS[k];if(!B)return;const r=b.bl[k]||0;if(r>=B.max){toast('Max rank');return;}const c=beBlessCost(k);if(b.dust<c){toast('Need '+c+' Relic Dust');return;}b.dust-=c;b.bl[k]=r+1;toast(B.n+' rank '+(r+1)+'!');beSfx('chime',2);save();}
-function beTransmute(){const b=beSt();if(b.dust<30){toast('Need 30 Relic Dust');return;}b.dust-=30;b.dr+=1;toast('Transmuted 30 Relic Dust into 1 Astral Drachma');beSfx('dust');save();}
+function beBlessBuy(k){const b=beSt(),B=BE_BLESS[k];if(!B)return;const r=b.bl[k]||0;if(r>=B.max){toast('Max rank');return;}const c=beBlessCost(k);if(b.dust<c){toast('Need '+c+' Relic Dust');beSfx('deny');return;}b.dust-=c;b.bl[k]=r+1;toast(B.n+' rank '+(r+1)+'!');beSfx('chime',2);save();}
+function beTransmute(){const b=beSt();if(b.dust<30){toast('Need 30 Relic Dust');beSfx('deny');return;}b.dust-=30;b.dr+=1;toast('Transmuted 30 Relic Dust into 1 Astral Drachma');beSfx('dust');save();}
 const BE_STATS=[['atk','Atk'],['str','Str'],['def','Def'],['acc','Acc'],['hp','HP'],['spow','Spell'],['matk','M.Atk'],['macc','M.Acc'],['mdef','M.Def'],['magic','Magic'],['racc','R.Acc'],['rstr','R.Str'],['rdef','R.Def'],['crit','Crit'],['ls','Leech'],['dmgp','Dmg%'],['blk','Block'],['haste','Haste']];
 function beCmp(k){const it=ITEMS[k]||{},eq=ITEMS[P.eq[it.slot]]||{};const out=[];for(const [s,lab] of BE_STATS){const a=+it[s]||0,e=+eq[s]||0;if(!a&&!e)continue;const df=a-e;out.push('<span style="color:'+(df>0?'#7aff8a':df<0?'#ff7a6a':'#c8c0b0')+'">'+(df>0?'▲':df<0?'▼':'=')+lab+' '+(df>0?'+':'')+df+'</span>');}return out.join(' ')||'<span style="color:#c8c0b0">no combat stats</span>';}
 
@@ -14578,7 +14831,7 @@ function beSetNemesis(k){const b=beSt(),d=MOBS[k.type];const again=!!k.beNem&&b.
 function beNemTick(){const b=beSt();if(!b.nem)return;if(BE.nemMob&&BE.nemMob.alive&&!BE.nemMob.gone)return;BE.nemMob=null;if(!beOutdoors()||P.hp<maxHp()*0.6)return;
   const c=mobs.filter(m=>m.type===b.nem.type&&beMobOk(m)&&Math.hypot(m.x-P.x,m.y-P.y)<1400);if(!c.length)return;const t=c[0];
   const a=Math.atan2(t.y-P.y,t.x-P.x),dd=Math.min(320,Math.hypot(t.x-P.x,t.y-P.y));const o=beSpawnSpecial('nem',b.nem.type,b.nem.lv,P.x+Math.cos(a)*dd,P.y+Math.sin(a)*dd);if(!o)return;BE.nemMob=o;
-  beBanner('☠ Your Nemesis has returned!',o.beName+' · Lv '+o.lv+' — avenge yourself!','#ff5a4a',4);beSfx('horn');}
+  beBanner('☠ Your Nemesis has returned!',o.beName+' · Lv '+o.lv+' — avenge yourself!','#ff5a4a',4);beSfx('nem');}
 function beNemReward(m){const b=beSt();const lv=m.lv,w=(b.nem&&b.nem.wins)||1;addCoins(Math.round((5+lv)*BRONZE_PER_SILVER),m.x,m.y-30);b.dust+=10+w*2;b.dr+=5;b.nemDone++;
   try{const g=gift23loot(Math.max(1,Math.min(MAX_LVL,lv))).gear;if(g)giveItem(g,1,true);}catch(e){}try{rollDrops(m);}catch(e){}
   gainXp(Math.round(mobXp(m)*3));b.nem=null;BE.nemMob=null;beBanner('⚔ VENGEANCE!','Your Nemesis is slain · +5 Astral Drachmas · bonus loot','#ff8a5a',3.5);beSfx('gong');heavyFx(4,0.06);beProg('nemesis',1,m);save();}
@@ -14636,7 +14889,7 @@ function tobWaveGain(c){const L=ARENA.L;return {s:Math.round((1+L*0.15)*(1+0.12*
     if(c>=5)beProg('trial5',1);P.hp=Math.min(maxHp(),P.hp+maxHp()*0.25);tobChoice();return;}
   // defeat or leaving the ring: keep half the coins & dust, chests are lost
   const p=TOB.pot,ks=Math.floor(p.s/2),kd=Math.floor(p.d/2);ARENA.on=false;arenaClear();ARENA.mode='games';trialHud();if(ks)addCoins(ks*BRONZE_PER_SILVER);beSt().dust+=kd;
-  const m='The Trial ends at wave '+(TOB.w+1)+'. You keep half the pot: '+ks+' silver, '+kd+' dust'+(p.ch?' — '+p.ch+' bonus chest'+(p.ch>1?'s':'')+' lost.':'.');toast(m);log('<span style="color:#ff9a7a">'+m+'</span>');TOB.pot={s:0,d:0,ch:0};save();};}
+  const m='The Trial ends at wave '+(TOB.w+1)+'. You keep half the pot: '+ks+' silver, '+kd+' dust'+(p.ch?' — '+p.ch+' bonus chest'+(p.ch>1?'s':'')+' lost.':'.');toast(m);log('<span style="color:#ff9a7a">'+m+'</span>');TOB.pot={s:0,d:0,ch:0};save();beSfx('tobfail');};}
 function tobChoice(){const p=TOB.pot,c=TOB.w,n=tobWaveGain(c+1),b=beSt();
   openPanel('<h2>🏛 Wave '+c+' cleared!</h2><p style="text-align:center"><b style="color:#ffd75a">Pot: '+p.s+' silver · '+p.d+' Relic Dust'+(p.ch?' · '+p.ch+' bonus chest'+(p.ch>1?'s':''):'')+'</b><br><small>Next wave adds +'+n.s+' silver, +'+n.d+' dust'+(n.ch?' and a BONUS CHEST':'')+((c+1)%5===4?' · a champion is coming':'')+'</small><br><small>Personal best: wave '+b.tob.best+'. If you fall, you keep half the coins &amp; dust and lose every chest.</small></p>'+
   '<div class="row"><button class="pb" data-a="botTobClaim">💰 Claim &amp; Exit</button><button class="pb" data-a="botTobPush" style="background:#6a2a1a">⚔ Push wave '+(c+1)+'</button></div>');}
@@ -14654,10 +14907,10 @@ const BE_SHOP={
   title_olympian:{cat:'title',n:'Title: the Olympian',tname:'the Olympian',p:25},title_unbowed:{cat:'title',n:'Title: Unbowed',tname:'Unbowed',p:25},title_hector:{cat:'title',n:'Title: Heir of Hector',tname:'Heir of Hector',p:30},
   perk_autosalv:{cat:'perk',n:'Auto-Salvage Commons (toggle)',p:80,d:'Common gear from kills turns straight into Relic Dust'},perk_reroll:{cat:'perk',n:'Contract Reroll (1 per day)',p:70,d:'Swap today\'s contracts for a fresh set once a day'}};
 const BE_PACKS=[['Hero\'s Tribute','300 Astral Drachmas'],['Olympian Patron','800 Drachmas + Golden Owl'],['Pantheon Chest','2000 Drachmas + all auras']];
-function beBuy(k){const b=beSt(),it=BE_SHOP[k];if(!it)return;if(b.own[k]){toast('Already unlocked');return;}if(b.dr<it.p){toast('Need '+it.p+' Astral Drachmas (you have '+b.dr+')');return;}b.dr-=it.p;b.own[k]=1;
+function beBuy(k){const b=beSt(),it=BE_SHOP[k];if(!it)return;if(b.own[k]){toast('Already unlocked');return;}if(b.dr<it.p){toast('Need '+it.p+' Astral Drachmas (you have '+b.dr+')');beSfx('deny');return;}b.dr-=it.p;b.own[k]=1;
   if(it.cat==='title'){TITLES[k]={name:it.tname,how:'Olympian Emporium'};grantTitle(k);}else if(it.cat==='perk'){if(k==='perk_autosalv')b.perk.autosalv=1;}else b.cos[it.cat]=k;
   toast('Unlocked: '+it.n);beSfx('buy');save();}
-function beEquip(k){const b=beSt(),it=BE_SHOP[k];if(!it||!b.own[k])return;if(it.cat==='title'){const t=V().titles;setTitle(t.cur===k?'':k);b.titleCur=V().titles.cur;}else if(it.cat==='perk'){if(k==='perk_autosalv')b.perk.autosalv=b.perk.autosalv?0:1;}else b.cos[it.cat]=b.cos[it.cat]===k?'':k;save();}
+function beEquip(k){const b=beSt(),it=BE_SHOP[k];if(!it||!b.own[k])return;if(it.cat==='title'){const t=V().titles;setTitle(t.cur===k?'':k);b.titleCur=V().titles.cur;}else if(it.cat==='perk'){if(k==='perk_autosalv')b.perk.autosalv=b.perk.autosalv?0:1;}else b.cos[it.cat]=b.cos[it.cat]===k?'':k;save();beSfx('equip');}
 function beTrailCol(){const k=beSt().cos.trail;return k&&BE_SHOP[k]?BE_SHOP[k].c:null;}
 {const _st=setTitle;setTitle=function(id){const r=_st.apply(this,arguments);try{beSt().titleCur=V().titles.cur;}catch(e){}return r;};}
 
@@ -14705,7 +14958,8 @@ const BE_IMG={};(function(){const A=(typeof BE_ART!=='undefined'&&BE_ART)||{};fo
 function beImg(k){const im=BE_IMG[k];return im&&im.complete&&im.naturalWidth>0?im:null;}
 function beIco(k,fb,sz){const A=(typeof BE_ART!=='undefined'&&BE_ART)||{};return A[k]?'<img class="beI" alt="" src="'+A[k]+'" style="width:'+(sz||16)+'px;height:'+(sz||16)+'px">':(fb||'');}
 (function(){const st=document.createElement('style');st.textContent='.beI{image-rendering:pixelated;image-rendering:crisp-edges;vertical-align:-3px;display:inline-block}#beLed .beI{vertical-align:middle}';document.head.appendChild(st);})();
-const BE_AMAP={crit:'crit',horn:'telegraph',gong:'wave_horn',jingle:'bounty_done',buy:'emporium_buy'};
+const BE_AMAP={crit:'crit',horn:'telegraph',gong:'wave_horn',jingle:'bounty_done',buy:'emporium_buy',
+  flow:'flow_up',kill:'elite_down',dust:'salvage',ui:'ui',nem:'nemesis_rise',tobfail:'trial_fail',deny:'deny',equip:'equip',unequip:'unequip'};
 function beEng(){try{const A=window.TroyBotAudio;return (A&&A.isUnlocked&&A.isUnlocked()&&!A.isMuted())?A:null;}catch(e){return null;}}
 // champions (Golden Hoplite / Cursed Champion) are drawn with their own sprite, y-sorted with the world
 function beDrawChamp(m){const im=beImg(m.beSpr);if(!im)return;const sc=V5SC*1.15,foot=m.y+12,moving=now-(m.lastMove||-9)<0.15,bob=moving?Math.round(Math.abs(Math.sin(now*10))*2):0;
@@ -14729,18 +14983,37 @@ function beDrawAmph(){const a=BE.amph;if(!a)return;const im=beImg('treasure_amph
 {const _dp=drawPet;const BE_PET_MAP={pet_phoenix:'pet_skin_phoenix',pet_owl:'pet_skin_golden_owl',pet_shadow:'pet_skin_shadow_wolf'};drawPet=function(){const b=beSt(),sk=BE_PET_MAP[b.cos.pet],im=sk&&beImg(sk);if(im&&PET.x){const sc=1.5,bob=Math.round(Math.sin(now*6)*2),flip=b.cos.pet==='pet_shadow'?(Math.cos(PET.face||0)>0):(b.cos.pet==='pet_owl'?false:(Math.cos(PET.face||0)<0)),yOff=b.cos.pet==='pet_shadow'?-28:-30;try{drawShadow(PET.x,PET.y+10,22);}catch(e){}
   cx.save();cx.translate(Math.round(PET.x),Math.round(PET.y+12-bob));if(flip)cx.scale(-1,1);cx.drawImage(im,Math.round(-16*sc),Math.round(yOff*sc),Math.round(32*sc),Math.round(32*sc));cx.restore();return;}return _dp.apply(this,arguments);};}
 // Backfill missing ITEM_ICON for sacred_scroll/tablet/book/hymn_olympus if absent
-try{if(typeof ITEM_ICON!=='undefined'&&ITEM_ICON){const fb=ITEM_ICON.lamp_1||ITEM_ICON.scroll||ITEM_ICON.tablet_fire;if(fb)for(const k of ['sacred_scroll','sacred_tablet','sacred_book','hymn_olympus'])if(ITEMS[k]&&!ITEM_ICON[k])ITEM_ICON[k]=fb;}}catch(e){}
-// Seamless TroyBotAudio music switching: gauntlet during Trial of Olympus, boss near Champion/Nemesis/God boss, hub in town
-const BE_MUS={cur:null,t:0};
-function beMusicTick(){try{const A=window.TroyBotAudio;if(!A||!A.playMusic||!A.isUnlocked||!A.isUnlocked()||A.isMuted()||!SFX.on||BE.muteAll)return;
-  let want=null;
-  if(ARENA.on&&ARENA.mode==='olympus')want='gauntlet';
-  else if(mobs.some(m=>m.alive&&!m.gone&&(m.beElite||m.beNem||m.boss||(typeof B31!=='undefined'&&B31[m.type]))&&dist(P,m)<560))want='boss';
-  else if(inSafe())want='hub';
-  if(want&&want!==BE_MUS.cur){BE_MUS.cur=want;A.playMusic(want);try{if(typeof MUS!=='undefined'&&MUS.cur)MUS.cur.volume=0;}catch(e){}}
-  else if(!want&&BE_MUS.cur){BE_MUS.cur=null;if(A.stopMusic)A.stopMusic();}
+try{if(typeof ITEM_ICON!=='undefined'&&ITEM_ICON){const pick=(...ks)=>{for(const k of ks)if(ITEM_ICON[k])return ITEM_ICON[k];return '';};const sm=pick('lamp_s','lamp_1','scroll','tablet_fire'),lg=pick('lamp_l','lamp_s','lamp_1','scroll');
+  for(const [k,fb] of [['sacred_scroll',sm],['sacred_tablet',sm],['sacred_book',lg],['hymn_olympus',lg]])if(ITEMS[k]&&!ITEM_ICON[k]&&fb)ITEM_ICON[k]=fb;}}catch(e){}
+// Bot Audio music (v36.6.3, audio audit 5c): gauntlet in the Trial of Olympus, boss near a fighting boss/Champion/Nemesis,
+// otherwise silent so the game's own zone soundtrack plays (towns keep the game's own town music).
+const BE_MUS={cur:null,t:0,hold:0};
+function beBossNear(){try{return mobs.some(m=>{if(!m.alive||m.gone)return false;const d=MOBS[m.type]||{};
+  const boss=m.beElite||m.beNem||m.boss||d.boss||d.mini||(typeof B31!=='undefined'&&B31[m.type]);if(!boss)return false;
+  const fighting=m.state==='chase'||m.hostile;return fighting&&dist(P,m)<560;});}catch(e){return false;}}
+function beMusicWant(){if(P.dead)return null;if(ARENA.on&&ARENA.mode==='olympus')return 'gauntlet';
+  return beBossNear()?'boss':null;}
+function beMusicTick(){try{const A=window.TroyBotAudio;if(!A||!A.setMusicContext)return;
+  let want=beMusicWant();
+  // small hold so the boss track doesn't flap when a boss flickers in and out of range
+  const t=performance.now();if(want==='boss')BE_MUS.hold=t;else if(BE_MUS.cur==='boss'&&t-BE_MUS.hold<2500&&!ARENA.on&&!P.dead)want='boss';
+  if(want===BE_MUS.cur)return;BE_MUS.cur=want;
+  // state is updated even while muted / locked: the engine remembers the desired track and plays it when it can
+  if(want==='gauntlet')A.setMusicContext('trial');else if(want==='boss')A.setMusicContext('boss');else A.setMusicContext('normal');
 }catch(e){}}
+// While Bot Audio is overriding, silence the game's own music chooser (it re-selects the zone track when the override ends).
+{const _mwB=musWant;musWant=function(){if(BE_MUS.cur)return null;return _mwB.apply(this,arguments);};}
 {const _bu=update;update=function(dt){const r=_bu.apply(this,arguments);BE_MUS.t+=dt;if(BE_MUS.t>=0.5){BE_MUS.t=0;beMusicTick();}return r;};}
+// Gear equip / unequip cues (audio audit 5b)
+{const _eqB=equipItem;equipItem=function(k){const r=_eqB.apply(this,arguments);if(r)beSfx('equip');return r;};
+ const _uqB=unequipSlot;unequipSlot=function(s){const r=_uqB.apply(this,arguments);if(r)beSfx('unequip');return r;};}
+// God mage sets (mg_<god>_<slot>): they were tagged mreq:70 ("Lv70" in the source comment), but Magic skill caps at SKILL_MAX (50),
+// so no player could ever equip them. The design is a hero-level-70 set (Artemis set is sold at hero Lv 70), so gate on hero level 70 instead.
+try{for(const g of ['apollo','poseidon','artemis','hades'])for(const sl of ['head','chest','legs','boots','ring']){const it=ITEMS['mg_'+g+'_'+sl];
+  if(it&&it.mreq>SKILL_MAX){it.req=Math.max(it.req||1,70);it.mreq=0;if(it.desc)it.desc=it.desc.replace('(Magic 70)','(Lv 70)');}}}catch(e){}
+// b31_hippo (alias of b31_hip3) has no LOOKS entry: guard the procedural human fallback so drawing it can never throw on 'helm'.
+try{if(typeof LOOKS!=='undefined'&&!LOOKS.b31_hippo)LOOKS.b31_hippo=LOOKS.champion||LOOKS.b31_hip3||LOOKS.hoplite||Object.values(LOOKS)[0];}catch(e){}
+{const _dhB=drawHumanEnt;drawHumanEnt=function(key,look,e,sc,face,swing,flash){if(!look){look=(typeof LOOKS!=='undefined'&&(LOOKS.champion||LOOKS.hoplite||Object.values(LOOKS)[0]))||{};}return _dhB.call(this,key,look,e,sc,face,swing,flash);};}
 function beAuraSprite(){const b=beSt(),k={aura_gold:'aura_olympian_gold',aura_ember:'aura_hades_ember'}[b.cos.aura];const im=k&&beImg(k);if(!im||P.dead)return;const s=2+0.06*Math.sin(now*3);cx.save();cx.globalAlpha=0.55+0.15*Math.sin(now*3);
   cx.drawImage(im,Math.round(P.x-16*s),Math.round(P.y+14-24*s),Math.round(32*s),Math.round(32*s));cx.restore();}
 
@@ -14848,7 +15121,13 @@ try{document.title='Defender of Troy — Bot Edition';}catch(e){}
 // Strictly opt-in (via ?mp=ws://... query param or window.TroyMP.connect()). Solo play never opens a socket.
 const TroyMP=(function(){
   const ZMAP={ilios:'Ilios',fields:'Thymbra Fields',ida:'Foothills of Ida',camp:'Achaean Camp',besika:'Besika Bay',kaja:'Kaja',shore:'Besika Bay',ridge:'Achaean Camp',cave:'Foothills of Ida',forest:'Kaja',plain:'Kaja'};
-  const S={ws:null,url:'',room:'',name:'Hero',pw:'',token:'',id:'',state:'offline',zone:'Ilios',peers:new Map(),chat:[],lastSend:0,lastZone:'',lastGear:'',lastAnim:'',reconnT:0,reconnN:0,want:false,err:''};
+  const S={ws:null,url:'',room:'',name:'Hero',pw:'',token:'',id:'',state:'offline',zone:'Ilios',peers:new Map(),chat:[],lastSend:0,lastZone:'',lastGear:'',lastAnim:'',reconnT:0,reconnN:0,want:false,err:'',lastHb:0,corr:0,freshTried:false,tok:''};
+  const TK='troyBot__coop_token';
+  function tokSave(o){try{sessionStorage.setItem(TK,JSON.stringify(o));}catch(e){}}
+  function tokLoad(){try{const o=JSON.parse(sessionStorage.getItem(TK)||'null');return o&&typeof o==='object'?o:null;}catch(e){return null;}}
+  function tokClear(){try{sessionStorage.removeItem(TK);}catch(e){}}
+  function say(t){try{if(typeof toast==='function')toast(t);}catch(e){}}
+  const FAILTXT={bad_password:'wrong Online password',room_full:'room is full (4 players max)',bad_room_code:'invalid room code',bad_token:'previous session expired'};
   function curZone(){try{return ZMAP[zoneKey()]||'Ilios';}catch(e){return 'Ilios';}}
   function curGear(){const g={};try{for(const k of ['weapon','shield','head','chest','legs','boots','cape','ring','neck','ammo'])if(P.eq&&P.eq[k])g[k]=P.eq[k];}catch(e){}return g;}
   function send(o){try{if(S.ws&&S.ws.readyState===1)S.ws.send(JSON.stringify(o));}catch(e){}}
@@ -14861,8 +15140,8 @@ const TroyMP=(function(){
   function onMsg(ev){
     let m;try{m=JSON.parse(ev.data);}catch(e){return;}
     if(!m||!m.t)return;
-    if(m.t==='hb'){send({t:'ping',ts:Date.now()});return;}
-    if(m.t==='welcome'){S.id=m.id||'';S.token=m.token||S.token;S.state='connected';S.reconnN=0;S.err='';S.lastZone=curZone();send({t:'zone',zone:S.lastZone,x:Math.round(P.x),y:Math.round(P.y)});send({t:'gear',gear:curGear()});return;}
+    if(m.t==='hb'){S.lastHb=performance.now();send({t:'ping',ts:Date.now()});return;}
+    if(m.t==='welcome'){S.id=m.id||'';S.token=m.token||S.token;S.state='connected';S.reconnN=0;S.err='';S.lastHb=performance.now();S.freshTried=false;if(S.token)tokSave({token:S.token,url:S.url,room:S.room,name:S.name,pw:S.pw});S.lastZone=curZone();send({t:'zone',zone:S.lastZone,x:Math.round(P.x),y:Math.round(P.y)});send({t:'gear',gear:curGear()});return;}
     if(m.t==='zone_state'){S.peers.clear();if(Array.isArray(m.players))m.players.forEach(upsertPeer);return;}
     if(m.t==='player_joined'){upsertPeer(m.p);return;}
     if(m.t==='player_left'||m.t==='player_disconnected'){S.peers.delete(m.id);return;}
@@ -14873,25 +15152,36 @@ const TroyMP=(function(){
     if(m.t==='player_hp'){const r=S.peers.get(m.id);if(r){if(Number.isFinite(m.hp))r.hp=m.hp;if(Number.isFinite(m.maxHp))r.maxHp=m.maxHp;}return;}
     if(m.t==='player_died'){const r=S.peers.get(m.id);if(r){r.dead=true;r.hp=0;}return;}
     if(m.t==='chat'){S.chat.push({id:m.id,name:m.name,text:m.text,t:now});if(S.chat.length>20)S.chat.shift();const r=S.peers.get(m.id);if(r){r.chat=m.text;r.chatT=4.5;}return;}
-    if(m.t==='join_fail'){S.err=m.why||'join_fail';S.want=false;S.state='error';return;}
+    if(m.t==='correct'){S.corr++;if(S.state==='connected'&&!P.dead){const z=curZone();
+        const hop=(Object.values(ZMAP).find(n=>n!==z))||'Ilios';
+        send({t:'zone',zone:hop,x:Math.round(P.x),y:Math.round(P.y)});send({t:'zone',zone:z,x:Math.round(P.x),y:Math.round(P.y)});
+        S.lastZone=z;S.lastSend=0;}return;}
+    if(m.t==='join_fail'){const why=m.why||'join_fail';S.err=why;
+      if(why==='bad_token'&&S.tok&&!S.freshTried){S.freshTried=true;S.tok='';tokClear();S.retryFresh=true;return;}
+      S.want=false;S.state='error';say('⚠ Online: could not join — '+(FAILTXT[why]||why));return;}
   }
   function connect(opts){
     opts=opts||{};
     if(!opts.url)return false;
     disconnect();
-    S.url=String(opts.url);S.room=String(opts.room||'TROY').toUpperCase();S.name=String(opts.name||'Hero').slice(0,16);S.pw=String(opts.password||'test');S.token=opts.token||'';S.want=true;S.state='connecting';S.err='';
+    S.url=String(opts.url);S.room=String(opts.room||'TROY').toUpperCase();S.name=String(opts.name||'Hero').slice(0,16);S.pw=String(opts.password||'test');S.token=opts.token||'';S.tok=S.token;S.want=true;S.state='connecting';S.err='';
     try{
       const ws=new WebSocket(S.url);S.ws=ws;
-      ws.onopen=()=>{const j=S.token?{t:'join',token:S.token,password:S.pw,room:S.room,name:S.name,gear:curGear()}:{t:'join',password:S.pw,room:S.room,name:S.name,gear:curGear()};send(j);};
+      ws.onopen=()=>{S.lastHb=performance.now();const j=S.tok?{t:'join',token:S.tok,password:S.pw,room:S.room,name:S.name,gear:curGear()}:{t:'join',password:S.pw,room:S.room,name:S.name,gear:curGear()};send(j);};
       ws.onmessage=onMsg;
       ws.onerror=()=>{S.err='ws_error';};
-      ws.onclose=()=>{if(S.ws!==ws)return;S.ws=null;S.peers.clear();if(S.want&&S.reconnN<5){S.state='reconnecting';S.reconnN++;S.reconnT=Math.min(8,1.2*S.reconnN);}else{S.state='offline';}};
+      ws.onclose=()=>{if(S.ws!==ws)return;S.ws=null;S.peers.clear();
+        if(S.retryFresh){S.retryFresh=false;S.state='reconnecting';S.reconnT=0.3;return;}
+        if(S.want&&S.reconnN<12){S.state='reconnecting';S.reconnN++;S.reconnT=Math.min(8,1+S.reconnN);}
+        else{if(S.want){S.want=false;say('⚠ Online: connection lost');}S.state='offline';}};
       return true;
     }catch(e){S.state='offline';S.err=e.message;return false;}
   }
-  function disconnect(){S.want=false;S.reconnT=0;S.reconnN=0;if(S.ws){try{send({t:'leave'});S.ws.close();}catch(e){}S.ws=null;}S.peers.clear();S.state='offline';}
+  function disconnect(){S.want=false;S.reconnT=0;S.reconnN=0;S.tok='';tokClear();if(S.ws){try{send({t:'leave'});S.ws.close();}catch(e){}S.ws=null;}S.peers.clear();S.state='offline';}
   function tick(dt){
     if(S.state==='reconnecting'&&S.want){S.reconnT-=dt;if(S.reconnT<=0)connect({url:S.url,room:S.room,name:S.name,password:S.pw,token:S.token});return;}
+    // dead-connection detection: the server sends hb every 5 s; 15 s of silence means the socket is dead
+    if(S.state==='connected'&&S.ws&&S.lastHb&&performance.now()-S.lastHb>15000){try{S.ws.close();}catch(e){}return;}
     for(const r of S.peers.values()){
       const dx=r.tx-r.x,dy=r.ty-r.y,d=Math.hypot(dx,dy);
       if(d>260){r.x=r.tx;r.y=r.ty;}else if(d>0.5){const k=Math.min(1,dt*12);r.x+=dx*k;r.y+=dy*k;r.walkT+=dt*6;}
@@ -14906,7 +15196,7 @@ const TroyMP=(function(){
     if(gs!==S.lastGear){S.lastGear=gs;send({t:'gear',gear:g});}
     if(t-S.lastSend>=65){
       S.lastSend=t;
-      const anim=P.swing>0?'attack':(Math.hypot(P.vx||0,P.vy||0)>5?'walk':'idle');
+      const anim=P.swing>0?'attack':((now-(P.lastMove||-9)<0.12)?'walk':'idle');
       send({t:'move',x:Math.round(P.x),y:Math.round(P.y),anim,face:+(P.face||0).toFixed(3)});
     }
   }
@@ -14940,13 +15230,15 @@ const TroyMP=(function(){
   }
   function drawAll(){for(const r of S.peers.values())drawPeer(r);}
   function chat(text){if(S.state==='connected')send({t:'chat',text:String(text||'').slice(0,140),scope:'zone'});}
-  function status(){return {state:S.state,id:S.id,room:S.room,name:S.name,zone:S.lastZone,peers:[...S.peers.values()].map(r=>({id:r.id,name:r.name,x:Math.round(r.x),y:Math.round(r.y),gear:r.gear,anim:r.anim})),chatCount:S.chat.length,err:S.err};}
+  function status(){return {state:S.state,id:S.id,room:S.room,name:S.name,zone:S.lastZone,peers:[...S.peers.values()].map(r=>({id:r.id,name:r.name,x:Math.round(r.x),y:Math.round(r.y),gear:r.gear,anim:r.anim})),chatCount:S.chat.length,err:S.err,reconnN:S.reconnN,corrections:S.corr,hasToken:!!S.token};}
   // Auto-connect ONLY when ?mp=ws://... is explicitly passed in URL
   try{
     const qp=new URLSearchParams(location.search);
     const mpUrl=qp.get('mp');
     if(mpUrl&&/^wss?:\/\//i.test(mpUrl)){
-      setTimeout(()=>connect({url:mpUrl,room:qp.get('room')||'TROY',name:qp.get('name')||'Hero',password:qp.get('pw')||'test'}),1200);
+      setTimeout(()=>{const sv=tokLoad();const o={url:mpUrl,room:qp.get('room')||'TROY',name:qp.get('name')||'Hero',password:qp.get('pw')||'test'};
+        if(sv&&sv.token&&sv.url===mpUrl&&(!qp.get('room')||String(sv.room||'').toUpperCase()===o.room.toUpperCase())){o.token=sv.token;o.room=sv.room||o.room;o.name=qp.get('name')||sv.name||o.name;o.password=qp.get('pw')||sv.pw||o.password;}
+        connect(o);},1200);
     }
   }catch(e){}
   return {connect,disconnect,tick,drawAll,chat,status};
